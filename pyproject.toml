@@ -1,6 +1,6 @@
 [project]
 name = "juplit"
-version = "0.3.1"
+version = "0.3.2"
 description = "Jupytext percent-format notebook workflow manager"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -49,7 +49,7 @@ sync         = {script = "juplit.tasks:sync_notebooks", help = "Sync .py<->ipynb
 nb           = {script = "juplit.tasks:generate_notebooks", help = "Generate .ipynb from .py files (run after cloning)"}
 clean        = {script = "juplit.tasks:clean_notebooks", help = "Sync then delete all .ipynb files"}
 test         = {cmd = "pytest", help = "Run tests"}
-check        = {cmd = "juplit check", help = "Fail if a committed notebook's outputs contradict its .py"}
+check        = {cmd = "juplit check --canonical", help = "Fail if a committed notebook's outputs contradict its .py, or a sync would rewrite a .py"}
 html         = {cmd = "juplit html", help = "Render a notebook to standalone HTML (nbconvert)"}
 docs         = {sequence = [{ref = "nb"}, {cmd = "mkdocs serve"}], help = "Generate notebooks then serve docs locally for preview"}
 docs-build   = {sequence = [{ref = "nb"}, {cmd = "mkdocs build"}], help = "Generate notebooks then build docs site"}

@@ -27,6 +27,18 @@ juplit clean   # sync then delete all .ipynb files (before AI agent sessions)
 juplit skill   # print the Claude Code skill file for juplit
 ```
 
+`juplit sync` gives jupytext only the pairs that changed since the last sync: a pair
+whose `.py` and `.ipynb` both have the hashes the last sync recorded in
+`.sync_hashes.json` is skipped, so a sync with nothing to do takes well under a second.
+A new juplit, a new jupytext or a changed `[tool.juplit]` / jupytext config makes the
+next sync a full one, which says why (`full sync of 201 pairs: jupytext 1.19.6 → 1.20.0`).
+`juplit sync --all` syncs every pair whatever the record says.
+
+`juplit check --canonical` fails on a paired `.py` that is not in jupytext's percent form.
+The next sync would rewrite such a file even if nobody touched its `.ipynb`, e.g. code
+after a `# %% [markdown]` cell with no `# %%` line, which the sync turns into comments.
+Run it in CI so the rewrite shows up there, not after someone else's pull.
+
 ## Artifact notebooks
 
 Some notebooks exist for their outputs — an analysis run against a live endpoint, where

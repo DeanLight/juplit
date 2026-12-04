@@ -102,8 +102,15 @@ poe sync       # generate .ipynb notebooks from .py files
    (`synced py → ipynb: …`, `synced ipynb → py: …`), plus any conflict, block or error;
    otherwise it prints `Sync: nothing changed`. A header that still has a
    `jupytext_version` line loses it once, reported as `removed jupytext_version from N
-   notebooks (one-time migration)`: commit that change with the rest
-3. Commit the `.py` file — `.ipynb` is gitignored
+   notebooks (one-time migration)`: commit that change with the rest. The sync skips
+   the pairs that did not change since the last one; after an upgrade or a config change
+   it syncs all of them once and says so (`full sync of N pairs: …`). `juplit sync --all`
+   forces that
+3. If the sync reports `synced ipynb → py` for a file whose notebook you did not touch,
+   your `.py` was not in jupytext's form and the sync rewrote it: read the diff, since code
+   after a `# %% [markdown]` cell with no `# %%` line comes back as comments.
+   `juplit check --canonical` finds such files before a sync does
+4. Commit the `.py` file — `.ipynb` is gitignored
 
 ### Before handing off to an AI agent
 
