@@ -15,9 +15,13 @@ app = cyclopts.App(
 
 
 @app.command
-def sync() -> None:
-    """Sync .py <-> .ipynb for all paired percent-format notebooks."""
-    sync_notebooks()
+def sync(all: bool = False) -> None:
+    """Sync .py <-> .ipynb for all paired percent-format notebooks.
+
+    Skips a pair whose .py and .ipynb are both as the last sync left them. --all syncs
+    every pair, ignoring that record (.sync_hashes.json).
+    """
+    sync_notebooks(all_pairs=all)
 
 
 @app.command
@@ -165,16 +169,21 @@ def run(notebook: str, cells: str | None = None, stale: bool = False, all: bool 
 
 
 @app.command
-def check(strict: bool = False) -> None:
+def check(strict: bool = False, canonical: bool = False) -> None:
     """Fail if a committed notebook's outputs no longer match the .py that produced them.
 
     Reads committed files only — no kernel, no local state — so it works on a fresh
     clone, in CI and in a pre-commit hook. --strict also fails on unverified outputs
-    (outputs juplit did not produce).
+    (outputs juplit did not produce). --canonical also fails on a paired .py that is not
+    in jupytext's percent form, which the next `juplit sync` would rewrite.
     """
     from juplit.artifacts import check_artifacts
+    from juplit.tasks import check_canonical
 
+    canonical_ok = check_canonical() if canonical else True
     check_artifacts(strict=strict)
+    if not canonical_ok:
+        raise SystemExit(1)
 
 
 @app.command

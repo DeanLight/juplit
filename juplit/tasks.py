@@ -10,17 +10,53 @@ import os
 import re
 import subprocess
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 
 def _find_pyproject_toml() -> Path | None:
     """Walk up from cwd to find the nearest pyproject.toml."""
-    current = Path.cwd()
-    for parent in [current, *current.parents]:
+    found = _pyproject_above(Path.cwd())
+    if found is None or not found.exists():         # never trust a cached miss
+        _pyproject_above.cache_clear()
+        found = _pyproject_above(Path.cwd())
+    return found
+
+
+@lru_cache(maxsize=16)
+def _pyproject_above(cwd: Path) -> Path | None:
+    """The nearest pyproject.toml at or above `cwd`. Cached: a sync asks hundreds of times."""
+    for parent in [cwd, *cwd.parents]:
         candidate = parent / "pyproject.toml"
         if candidate.exists():
             return candidate
     return None
+
+
+def _read_pyproject(toml_path: Path) -> dict:
+    """The parsed `toml_path`, read once per version of the file (path, mtime and size)."""
+    try:
+        stat = toml_path.stat()
+    except OSError:
+        return {}
+    return _parsed_toml(toml_path, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=16)
+def _parsed_toml(toml_path: Path, mtime_ns: int, size: int) -> dict:
+    try:
+        with open(toml_path, "rb") as f:
+            return tomllib.load(f)
+    except OSError:
+        return {}
+
+
+def _tool_table(name: str) -> dict:
+    """The `[tool.<name>]` table of the nearest pyproject.toml, or an empty dict."""
+    toml_path = _find_pyproject_toml()
+    if toml_path is None:
+        return {}
+    return _read_pyproject(toml_path).get("tool", {}).get(name, {})
 
 
 def _get_src_dirs(toml_path: Path | None = None) -> list[Path]:
@@ -30,17 +66,12 @@ def _get_src_dirs(toml_path: Path | None = None) -> list[Path]:
         toml_path = _find_pyproject_toml()
     root = toml_path.parent if toml_path is not None else Path.cwd()
     if toml_path is not None:
-        try:
-            with open(toml_path, "rb") as f:
-                config = tomllib.load(f)
-            juplit_cfg = config.get("tool", {}).get("juplit", {})
-            dirs = juplit_cfg.get("notebook_src_dirs") or juplit_cfg.get("notebook_src_dir")
-            if dirs:
-                if isinstance(dirs, str):
-                    dirs = [dirs]
-                return [root / d for d in dirs]
-        except OSError:
-            pass
+        juplit_cfg = _read_pyproject(toml_path).get("tool", {}).get("juplit", {})
+        dirs = juplit_cfg.get("notebook_src_dirs") or juplit_cfg.get("notebook_src_dir")
+        if dirs:
+            if isinstance(dirs, str):
+                dirs = [dirs]
+            return [root / d for d in dirs]
     return [root / "src"]
 
 
@@ -102,8 +133,12 @@ def _paired_ipynb(py_file: Path) -> Path:
 def _repo_root() -> Path:
     """The directory the sync state and file keys are anchored to (pyproject parent)."""
     toml_path = _find_pyproject_toml()
-    root = toml_path.parent if toml_path is not None else Path.cwd()
-    return root.resolve()
+    return _resolved(toml_path.parent if toml_path is not None else Path.cwd())
+
+
+@lru_cache(maxsize=16)
+def _resolved(path: Path) -> Path:
+    return path.resolve()
 
 
 def _key(f: Path, root: Path) -> str:
@@ -122,30 +157,113 @@ def _state_path() -> Path:
     return _repo_root() / ".sync_hashes.json"
 
 
+# The state entry that records what wrote the others. It is never a path, so an older
+# juplit, which looks up paths only, ignores it.
+FINGERPRINT_KEY = "__juplit__"
+
+
 def _load_hashes() -> dict[str, dict[str, str]]:
-    """Return the per-file `{path: {"py": hash, "ipynb": hash}}` from the last sync."""
+    """Return the per-file `{path: {"py": hash, "ipynb": hash}}` from the last sync.
+
+    Also holds the fingerprint under `FINGERPRINT_KEY`, when the last sync recorded one.
+    """
     p = _state_path()
     if p.exists():
         try:
-            return json.loads(p.read_text())
+            state = json.loads(p.read_text())
         except Exception:
             return {}
+        return state if isinstance(state, dict) else {}
     return {}
 
 
-def _save_hashes(files: list[Path]) -> None:
+def _save_hashes(files: list[Path], fingerprint: dict[str, str] | None = None,
+                 forget: list[Path] = ()) -> None:
     """Record the `.py` and `.ipynb` hashes of each file as the new sync baseline.
 
     Merges into the existing state rather than replacing it, so callers can save
     a subset (e.g. everything except overwrite-blocked files, whose old baseline
-    must survive) without dropping the others' recorded hashes.
+    must survive) without dropping the others' recorded hashes. Drops the entry of
+    every `.py` that no longer exists, and of each file in `forget`. Records
+    `fingerprint` when given; with none, drops the recorded one, so the next sync is full.
     """
     root = _repo_root()
     state = _load_hashes()
     for f in files:
         if f.exists():
             state[_key(f, root)] = {"py": _hash_file(f), "ipynb": _hash_file(_paired_ipynb(f))}
+    for f in forget:
+        state.pop(_key(f, root), None)
+    for key in [k for k in state if k != FINGERPRINT_KEY and not (root / k).exists()]:
+        del state[key]
+    if fingerprint is None:
+        state.pop(FINGERPRINT_KEY, None)
+    else:
+        state[FINGERPRINT_KEY] = fingerprint
     _state_path().write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+# ── Skip the pairs that did not change since the last sync ────────────────────
+
+def _juplit_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("juplit")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _jupytext_version() -> str:
+    import jupytext
+
+    return jupytext.__version__
+
+
+def _config_hash() -> str:
+    """sha256 of `[tool.juplit]`, `[tool.jupytext]` and any jupytext config file at the root."""
+    from jupytext.config import JUPYTEXT_CONFIG_FILES
+
+    root = _repo_root()
+    parts = [json.dumps([_tool_table("juplit"), _tool_table("jupytext")], sort_keys=True,
+                        default=str)]
+    for name in JUPYTEXT_CONFIG_FILES:
+        config_file = root / name
+        if config_file.is_file():
+            parts.append(f"{name}\n{config_file.read_text()}")
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _fingerprint() -> dict[str, str]:
+    """What decides how a sync writes a pair: if any part changes, every pair syncs once."""
+    return {"juplit": _juplit_version(), "jupytext": _jupytext_version(),
+            "config": _config_hash()}
+
+
+def _full_sync_reason(recorded: dict | None, current: dict[str, str]) -> str | None:
+    """Why the recorded fingerprint no longer holds, or None when it holds or none was recorded."""
+    if not isinstance(recorded, dict) or recorded == current:
+        return None
+    reasons = [f"{tool} {recorded.get(tool)} → {current[tool]}"
+               for tool in ("juplit", "jupytext") if recorded.get(tool) != current[tool]]
+    if recorded.get("config") != current["config"]:
+        reasons.append("the [tool.juplit] or jupytext config changed")
+    return ", ".join(reasons)
+
+
+def _in_sync(f: Path, root: Path, prev: dict[str, dict[str, str]]) -> bool:
+    """True if both files of the pair are byte for byte what the last sync left.
+
+    juplit records a pair's hashes only after jupytext, the version strip and the
+    artifact normalize ran on it, so for such a pair jupytext would write nothing.
+    The caller checks the fingerprint; this checks the pair.
+    """
+    recorded = prev.get(_key(f, root))
+    if not isinstance(recorded, dict):
+        return False
+    ipynb = _paired_ipynb(f)
+    return (ipynb.exists() and _hash_file(f) == recorded.get("py")
+            and _hash_file(ipynb) == recorded.get("ipynb"))
 
 
 def _py_edited_since_sync(f: Path, root: Path, prev: dict[str, dict[str, str]]) -> bool:
@@ -157,16 +275,26 @@ def _py_edited_since_sync(f: Path, root: Path, prev: dict[str, dict[str, str]]) 
     return bool(recorded) and _hash_file(f) != recorded.get("py")
 
 
-def _is_gitignored(path: Path) -> bool:
-    """True if git would ignore `path`. False when git is unavailable or this is no repo."""
+def _gitignored(paths: list[Path]) -> set[Path]:
+    """The `paths` git would ignore, from one `git check-ignore --stdin` call.
+
+    Empty when git is unavailable or this is no repo: exit 1 means none is ignored,
+    exit 128 means no repo.
+    """
+    if not paths:
+        return set()
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-q", str(path)],
-            cwd=_repo_root(), capture_output=True,
+            ["git", "check-ignore", "--stdin"],
+            cwd=_repo_root(), input="\n".join(str(p) for p in paths) + "\n",
+            capture_output=True, text=True,
         )
     except OSError:
-        return False
-    return result.returncode == 0
+        return set()
+    if result.returncode != 0:
+        return set()
+    ignored = set(result.stdout.splitlines())
+    return {p for p in paths if str(p) in ignored}
 
 
 def _warn_gitignored_artifacts(py_files: list[Path]) -> None:
@@ -178,10 +306,10 @@ def _warn_gitignored_artifacts(py_files: list[Path]) -> None:
     from juplit.artifacts import is_artifact
 
     root = _repo_root()
-    hidden = [
-        _key(f, root) for f in py_files
-        if is_artifact(f) and _paired_ipynb(f).exists() and _is_gitignored(_paired_ipynb(f))
-    ]
+    notebooks = [_paired_ipynb(f) for f in py_files
+                 if is_artifact(f) and _paired_ipynb(f).exists()]
+    ignored = _gitignored(notebooks)
+    hidden = [_key(f.with_suffix(".py"), root) for f in notebooks if f in ignored]
     if hidden:
         print(_fmt(
             "artifact GITIGNORED — outputs are preserved locally but will never be "
@@ -269,6 +397,62 @@ def _read_bytes(path: Path) -> bytes | None:
         return path.read_bytes()
     except OSError:
         return None
+
+
+# ── Files a sync would rewrite ────────────────────────────────────────────────
+
+def first_rewrite(text: str) -> tuple[int, str, str] | None:
+    """Where a sync would rewrite this percent text: (line number, line, what it becomes).
+
+    None when jupytext writes the text back as it is, the header's `jupytext_version`
+    aside. jupytext reads a percent `.py` and writes it in its own form, so a `.py` not
+    in that form is rewritten by the next sync even when nobody touched its `.ipynb`.
+    A line that is gone, or new, is shown as an empty string.
+    """
+    import jupytext
+
+    back = strip_jupytext_version(
+        jupytext.writes(jupytext.reads(text, fmt="py:percent"), fmt="py:percent"))
+    text = strip_jupytext_version(text)
+    if back == text:
+        return None
+    old, new = text.splitlines(), back.splitlines()
+    for number, (old_line, new_line) in enumerate(zip(old, new), start=1):
+        if old_line != new_line:
+            return number, old_line, new_line
+    number = min(len(old), len(new)) + 1
+    return number, (old + [""])[number - 1], (new + [""])[number - 1]
+
+
+def check_canonical() -> bool:
+    """Name every paired `.py` that a sync would rewrite. True if there is none.
+
+    The `juplit check --canonical` guard: reads committed files only, needs no sync
+    state. A repo with no paired files fails, because a check that saw nothing did not pass.
+    """
+    from juplit.artifacts import artifact_py_files
+
+    files = sorted(set(_find_percent_notebook_py_files()) | set(artifact_py_files()))
+    root = _repo_root()
+    if not files:
+        dirs = [_key(d, root) for d in _get_src_dirs()]
+        print(f"check FAIL no paired percent notebooks under notebook_src_dirs {json.dumps(dirs)}")
+        return False
+    failures = []
+    for f in files:
+        found = first_rewrite(f.read_text())
+        if found is not None:
+            number, old, new = found
+            failures.append(
+                f"{_key(f, root)}: not in jupytext's percent form, so `juplit sync` will "
+                f'rewrite it; the first change is at line {number}: "{old}" becomes "{new}". '
+                "Run `juplit sync` and read the diff before you commit."
+            )
+    for failure in failures:
+        print(f"check FAIL {failure}")
+    if not failures:
+        print(f"check: {len(files)} paired notebook(s) in jupytext's percent form")
+    return not failures
 
 
 # ── Jupytext runner ───────────────────────────────────────────────────────────
@@ -506,12 +690,20 @@ def _report_migration(count: int) -> None:
 
 # ── Public tasks ─────────────────────────────────────────────────────────────
 
-def sync_notebooks() -> None:
+def sync_notebooks(all_pairs: bool = False) -> None:
     """Sync `.py` and `.ipynb` files for all paired percent-format notebooks.
 
     Walks the configured `notebook_src_dirs` (from `[tool.juplit]` in
     `pyproject.toml`) and calls `jupytext --sync` on every `.py` file that has
-    a jupytext percent-format header pairing it with an `.ipynb`.
+    a jupytext percent-format header pairing it with an `.ipynb`, except a pair
+    whose two files both have the hashes the last sync recorded (`_in_sync`):
+    jupytext would write nothing for it. That skip holds only while the
+    fingerprint the last sync recorded (juplit's version, jupytext's version
+    and the config, see `_fingerprint`) is the current one. When it is not, or
+    with `all_pairs`, every pair syncs, and the first line says why:
+    `full sync of N pairs: <reason>`. With no recorded fingerprint (a first
+    sync, an older juplit's state, or after `juplit nb`) every pair syncs too,
+    and no line says so.
 
     Prints only what changed: the synced files split by direction (`py → ipynb`
     vs `ipynb → py`), conflicts, overwrite-blocked files, errors and stale
@@ -530,7 +722,9 @@ def sync_notebooks() -> None:
     unchanged since the last sync still sync both ways as usual.
 
     Raises `SystemExit(1)` if jupytext reports any errors, or if any file was
-    overwrite-blocked.
+    overwrite-blocked. A jupytext call that reports an error saves no state for
+    any of its files, because jupytext stops at the first bad one: the next
+    sync tries them all again.
     """
     from juplit.artifacts import artifact_py_files
 
@@ -539,11 +733,19 @@ def sync_notebooks() -> None:
         print("No percent notebook .py files found.")
         return
 
-    _prepare_artifacts(files)
     prev = _load_hashes()
     root = _repo_root()
-    guarded = [f for f in files if _py_edited_since_sync(f, root, prev)]
-    normal = [f for f in files if f not in guarded]
+    fingerprint = _fingerprint()
+    recorded = prev.get(FINGERPRINT_KEY)
+    reason = "--all" if all_pairs else _full_sync_reason(recorded, fingerprint)
+    if reason:
+        print(f"full sync of {len(files)} pairs: {reason}")
+    may_skip = recorded == fingerprint and not all_pairs
+    todo = [f for f in files if not (may_skip and _in_sync(f, root, prev))]
+
+    _prepare_artifacts(todo)
+    guarded = [f for f in todo if _py_edited_since_sync(f, root, prev)]
+    normal = [f for f in todo if f not in guarded]
 
     g_normal, e_normal = _run_jupytext(["--sync"], normal)
     g_guard, e_guard = _run_jupytext(
@@ -553,10 +755,14 @@ def sync_notebooks() -> None:
     errors = e_normal + e_guard
 
     # Blocked files were not synced — keep their prior baseline so the guard
-    # keeps firing until the user resolves them; save everything else once.
+    # keeps firing until the user resolves them. A call with an error keeps the
+    # prior baseline of all its files, and the fingerprint is not advanced, so a
+    # full sync that failed is full again. Save everything else once.
     risk_keys = set(groups["overwrite_risk"])
-    _normalize_artifacts([f for f in files if _key(f, root) not in risk_keys])
-    _save_hashes([f for f in files if _key(f, root) not in risk_keys])
+    failed = set((normal if e_normal else []) + (guarded if e_guard else []))
+    synced = [f for f in todo if _key(f, root) not in risk_keys and f not in failed]
+    _normalize_artifacts(synced)
+    _save_hashes(synced, fingerprint=recorded if failed else fingerprint)
     _warn_gitignored_artifacts(files)
 
     if groups["to_ipynb"]:
@@ -616,7 +822,8 @@ def generate_notebooks() -> None:
     groups = {k: g_plain[k] + g_keep[k] for k in g_plain}
     errors = e_plain + e_keep
     _normalize_artifacts(files)
-    _save_hashes(files)
+    # `--to notebook` is not a sync, so the next sync must not skip these pairs.
+    _save_hashes(files, fingerprint=None)
     if keep_outputs:
         print(_fmt("nb kept outputs (artifact)", [_key(f, _repo_root()) for f in keep_outputs]))
     _warn_gitignored_artifacts(files)

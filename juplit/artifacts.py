@@ -14,7 +14,6 @@ bars — so re-running and getting the same results produces no diff.
 """
 
 import hashlib
-import tomllib
 from functools import lru_cache
 from typing import Literal
 from pathlib import Path
@@ -25,10 +24,10 @@ from nbformat import NotebookNode
 
 from juplit.tasks import (
     _find_percent_notebook_py_files,
-    _find_pyproject_toml,
     _is_paired_notebook,
     _paired_ipynb,
     _repo_root,
+    _tool_table,
     strip_jupytext_version,
 )
 
@@ -41,15 +40,11 @@ DEFAULT_MAX_NOTEBOOK_BYTES = 10_000_000
 # ── Registry ─────────────────────────────────────────────────────────────────
 
 def _juplit_config() -> dict:
-    """The `[tool.juplit]` table, or an empty dict when there is no pyproject."""
-    toml_path = _find_pyproject_toml()
-    if toml_path is None:
-        return {}
-    try:
-        with open(toml_path, "rb") as f:
-            return tomllib.load(f).get("tool", {}).get("juplit", {})
-    except OSError:
-        return {}
+    """The `[tool.juplit]` table, or an empty dict when there is no pyproject.
+
+    Read once per version of the file, not once per call: `is_artifact` asks for every pair.
+    """
+    return _tool_table("juplit")
 
 
 def artifact_globs() -> list[str]:
@@ -363,7 +358,7 @@ def check_artifacts(strict: bool = False) -> None:
 
     Raises `SystemExit(1)` when anything failed.
     """
-    from juplit.tasks import _is_gitignored, _key
+    from juplit.tasks import _gitignored, _key
 
     py_files = artifact_py_files()
     if not py_files:
@@ -371,13 +366,14 @@ def check_artifacts(strict: bool = False) -> None:
         return
 
     root, failures, warnings = _repo_root(), [], []
+    ignored = _gitignored([_paired_ipynb(f) for f in py_files])
     for py_file in py_files:
         name = _key(py_file, root)
         ipynb = _paired_ipynb(py_file)
         if not ipynb.exists():
             failures.append(f"{name}: no committed .ipynb — run `juplit nb`")
             continue
-        if _is_gitignored(ipynb):
+        if ipynb in ignored:
             failures.append(
                 f"{name}: its .ipynb is gitignored, so the outputs will never be "
                 f"committed — un-ignore it (`!{_key(ipynb, root)}`)"
